@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useCallback } from 'react';
 import ReCAPTCHA from 'react-google-recaptcha';
 import { useCheckEmail, useGetDomains } from '@workspace/api-client-react';
 import type { EmailCheckResultStatus } from '@workspace/api-client-react';
@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
-// hi2.in's own reCAPTCHA v2 site key
+// hi2.in's invisible reCAPTCHA v2 site key (confirmed from HAR — api2/clr endpoint)
 const HI2_RECAPTCHA_KEY = '6LfEUPkgAAAAAKTgbMoewQkWBEQhO2VPL4QviKct';
 
 type HistoryItem = {
@@ -38,107 +38,124 @@ type HistoryItem = {
   timestamp: number;
 };
 
-const StatusIcon = ({
-  status,
-  className,
-}: {
-  status: EmailCheckResultStatus;
-  className?: string;
-}) => {
+const StatusIcon = ({ status, className }: { status: EmailCheckResultStatus; className?: string }) => {
   switch (status) {
-    case 'available':  return <CheckCircle2 className={cn('text-emerald-500', className)} />;
-    case 'taken':      return <XCircle      className={cn('text-rose-500',    className)} />;
-    case 'unverifiable': return <AlertTriangle className={cn('text-amber-500', className)} />;
-    case 'rate_limited': return <Clock        className={cn('text-blue-500',  className)} />;
-    case 'error':      return <AlertOctagon  className={cn('text-red-500',    className)} />;
-    default:           return null;
+    case 'available':    return <CheckCircle2  className={cn('text-emerald-500', className)} />;
+    case 'taken':        return <XCircle       className={cn('text-rose-500',    className)} />;
+    case 'unverifiable': return <AlertTriangle className={cn('text-amber-500',   className)} />;
+    case 'rate_limited': return <Clock         className={cn('text-blue-500',    className)} />;
+    case 'error':        return <AlertOctagon  className={cn('text-red-500',     className)} />;
+    default:             return null;
   }
 };
 
 const statusColor = (s: EmailCheckResultStatus) => {
   switch (s) {
-    case 'available':   return 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20';
-    case 'taken':       return 'bg-rose-500/10 text-rose-500 border-rose-500/20';
-    case 'unverifiable':return 'bg-amber-500/10 text-amber-500 border-amber-500/20';
-    case 'rate_limited':return 'bg-blue-500/10 text-blue-500 border-blue-500/20';
-    case 'error':       return 'bg-red-500/10 text-red-500 border-red-500/20';
-    default:            return 'bg-muted text-muted-foreground border-border';
+    case 'available':    return 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20';
+    case 'taken':        return 'bg-rose-500/10 text-rose-500 border-rose-500/20';
+    case 'unverifiable': return 'bg-amber-500/10 text-amber-500 border-amber-500/20';
+    case 'rate_limited': return 'bg-blue-500/10 text-blue-500 border-blue-500/20';
+    case 'error':        return 'bg-red-500/10 text-red-500 border-red-500/20';
+    default:             return 'bg-muted text-muted-foreground border-border';
   }
 };
 
 const statusLabel = (s: EmailCheckResultStatus) => s.replace('_', ' ');
 
 export default function Home() {
-  const [prefix, setPrefix]       = useState('');
-  const [domain, setDomain]       = useState<string>('random');
-  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
-  const [history, setHistory]     = useState<HistoryItem[]>([]);
+  const [prefix, setPrefix] = useState('');
+  const [domain, setDomain] = useState<string>('random');
+  const [history, setHistory] = useState<HistoryItem[]>([]);
   const [currentResult, setCurrentResult] = useState<HistoryItem | null>(null);
+  const [isVerifying, setIsVerifying] = useState(false);
+
+  // Store pending check while invisible CAPTCHA resolves
+  const pendingRef = useRef<{ prefix: string; domain: string } | null>(null);
   const captchaRef = useRef<ReCAPTCHA>(null);
 
   const { data: domainsData } = useGetDomains();
   const checkEmail = useCheckEmail();
 
+  const runCheck = useCallback(
+    (p: string, d: string, token: string) => {
+      const inputDomain = d === 'random' ? undefined : d;
+      checkEmail.mutate(
+        { data: { prefix: p, domain: inputDomain, recaptchaToken: token } },
+        {
+          onSuccess: (result) => {
+            const isDefinitive = result.status === 'available' || result.status === 'taken';
+            const resolvedDomain =
+              result.domain || (isDefinitive && d !== 'random' ? d : null);
+            const resolvedEmail =
+              result.email ||
+              (isDefinitive && resolvedDomain ? `${result.prefix}@${resolvedDomain}` : null);
+
+            const item: HistoryItem = {
+              id: crypto.randomUUID(),
+              prefix: result.prefix,
+              domain: resolvedDomain,
+              email: resolvedEmail,
+              status: result.status,
+              message: result.message || null,
+              timestamp: Date.now(),
+            };
+            setCurrentResult(item);
+            setHistory((prev) => [item, ...prev].slice(0, 20));
+          },
+          onError: (err) => {
+            const item: HistoryItem = {
+              id: crypto.randomUUID(),
+              prefix: p,
+              domain: d !== 'random' ? d : null,
+              email: null,
+              status: 'error',
+              message: err instanceof Error ? err.message : 'Network error — please try again.',
+              timestamp: Date.now(),
+            };
+            setCurrentResult(item);
+            setHistory((prev) => [item, ...prev].slice(0, 20));
+          },
+          onSettled: () => {
+            // Reset CAPTCHA — tokens are single-use
+            captchaRef.current?.reset();
+            pendingRef.current = null;
+            setIsVerifying(false);
+          },
+        }
+      );
+    },
+    [checkEmail]
+  );
+
+  // Called by invisible reCAPTCHA once Google issues a token
+  const handleCaptchaToken = useCallback(
+    (token: string | null) => {
+      if (!token || !pendingRef.current) {
+        setIsVerifying(false);
+        return;
+      }
+      runCheck(pendingRef.current.prefix, pendingRef.current.domain, token);
+    },
+    [runCheck]
+  );
+
   const handleCheck = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = prefix.trim();
-    if (!trimmed || !captchaToken) return;
+    if (!trimmed || isVerifying || checkEmail.isPending) return;
 
-    const inputDomain = domain === 'random' ? undefined : domain;
-
-    checkEmail.mutate(
-      { data: { prefix: trimmed, domain: inputDomain, recaptchaToken: captchaToken } },
-      {
-        onSuccess: (result) => {
-          const isDefinitive = result.status === 'available' || result.status === 'taken';
-          const resolvedDomain =
-            result.domain || (isDefinitive && domain !== 'random' ? domain : null);
-          const resolvedEmail =
-            result.email ||
-            (isDefinitive && resolvedDomain ? `${result.prefix}@${resolvedDomain}` : null);
-
-          const item: HistoryItem = {
-            id: crypto.randomUUID(),
-            prefix: result.prefix,
-            domain: resolvedDomain,
-            email: resolvedEmail,
-            status: result.status,
-            message: result.message || null,
-            timestamp: Date.now(),
-          };
-          setCurrentResult(item);
-          setHistory((prev) => [item, ...prev].slice(0, 20));
-        },
-        onError: (err) => {
-          const item: HistoryItem = {
-            id: crypto.randomUUID(),
-            prefix: trimmed,
-            domain: domain !== 'random' ? domain : null,
-            email: null,
-            status: 'error',
-            message: err instanceof Error ? err.message : 'Network error — please try again.',
-            timestamp: Date.now(),
-          };
-          setCurrentResult(item);
-          setHistory((prev) => [item, ...prev].slice(0, 20));
-        },
-        onSettled: () => {
-          // Always reset CAPTCHA after each check — tokens are single-use
-          captchaRef.current?.reset();
-          setCaptchaToken(null);
-        },
-      }
-    );
+    pendingRef.current = { prefix: trimmed, domain };
+    setIsVerifying(true);
+    captchaRef.current?.execute();
   };
 
   const displayEmail = (item: HistoryItem) =>
     item.email || (item.domain ? `${item.prefix}@${item.domain}` : item.prefix);
 
-  const canSubmit = !!prefix.trim() && !!captchaToken && !checkEmail.isPending;
+  const isLoading = isVerifying || checkEmail.isPending;
 
   return (
     <div className="min-h-[100dvh] w-full flex flex-col items-center pt-16 px-4 sm:px-6 md:pt-24 pb-16 bg-background relative overflow-hidden">
-      {/* Ambient glow */}
       <div className="absolute inset-0 pointer-events-none flex items-start justify-center overflow-hidden">
         <div className="w-[700px] h-[400px] bg-primary/5 rounded-full blur-3xl opacity-25 -top-32 relative" />
       </div>
@@ -157,8 +174,6 @@ export default function Home() {
 
         {/* Form card */}
         <div className="bg-card border border-border rounded-xl p-5 shadow-xl shadow-black/20 space-y-4">
-
-          {/* Input row */}
           <form onSubmit={handleCheck} className="flex flex-col sm:flex-row gap-3">
             <div className="flex-1 flex rounded-lg bg-input/40 border border-border focus-within:ring-1 focus-within:ring-ring focus-within:border-ring transition-all overflow-hidden">
               <Input
@@ -183,15 +198,16 @@ export default function Home() {
                 </SelectContent>
               </Select>
             </div>
+
             <Button
               type="submit"
-              disabled={!canSubmit}
+              disabled={isLoading || !prefix.trim()}
               className="h-11 sm:w-[110px] font-medium shrink-0"
             >
-              {checkEmail.isPending ? (
+              {isLoading ? (
                 <div className="flex items-center gap-2">
                   <div className="w-3.5 h-3.5 border-2 border-primary-foreground/30 border-t-primary-foreground rounded-full animate-spin" />
-                  <span>Checking</span>
+                  <span>{isVerifying ? 'Verifying' : 'Checking'}</span>
                 </div>
               ) : (
                 <div className="flex items-center gap-2">
@@ -202,27 +218,21 @@ export default function Home() {
             </Button>
           </form>
 
-          {/* reCAPTCHA — uses hi2.in's site key; token forwarded to their API */}
-          <div className="flex flex-col items-center gap-1">
-            <ReCAPTCHA
-              ref={captchaRef}
-              sitekey={HI2_RECAPTCHA_KEY}
-              theme="dark"
-              onChange={(token) => setCaptchaToken(token)}
-              onExpired={() => setCaptchaToken(null)}
-              onErrored={() => setCaptchaToken(null)}
-            />
-            {!captchaToken && (
-              <p className="text-xs text-muted-foreground/60 mt-1">
-                Complete the CAPTCHA above, then click Check
-              </p>
-            )}
-          </div>
+          {/* Invisible reCAPTCHA — badge appears bottom-right per Google policy */}
+          <ReCAPTCHA
+            ref={captchaRef}
+            sitekey={HI2_RECAPTCHA_KEY}
+            size="invisible"
+            badge="bottomright"
+            onChange={handleCaptchaToken}
+            onExpired={() => { setIsVerifying(false); pendingRef.current = null; }}
+            onErrored={() => { setIsVerifying(false); pendingRef.current = null; }}
+          />
 
           {/* Result */}
           {currentResult && (
             <div className="animate-in fade-in slide-in-from-bottom-2 duration-300 space-y-2">
-              <div className={cn('rounded-lg p-4 border space-y-1', statusColor(currentResult.status))}>
+              <div className={cn('rounded-lg p-4 border', statusColor(currentResult.status))}>
                 <div className="flex items-start gap-3">
                   <StatusIcon status={currentResult.status} className="w-5 h-5 shrink-0 mt-0.5" />
                   <div className="min-w-0 flex-1 space-y-1">

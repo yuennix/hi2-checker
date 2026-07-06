@@ -1,0 +1,27 @@
+kind = "web"
+previewPath = "/"
+title = "hi2.in Email Checker"
+version = "1.0.0"
+id = "artifacts/hi2-checker"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 25540
+
+[services.development]
+run = "pnpm --filter @workspace/hi2-checker run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/hi2-checker", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/hi2-checker/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "25540"
+BASE_PATH = "/"

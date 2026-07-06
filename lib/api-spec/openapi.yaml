@@ -10,6 +10,8 @@ servers:
 tags:
   - name: health
     description: Health operations
+  - name: email
+    description: Email availability operations
 paths:
   /healthz:
     get:
@@ -24,6 +26,38 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+  /check-email:
+    post:
+      operationId: checkEmail
+      tags: [email]
+      summary: Check hi2.in email availability
+      description: Checks whether a given username is available on hi2.in
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmailCheckInput"
+      responses:
+        "200":
+          description: Check result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmailCheckResult"
+  /domains:
+    get:
+      operationId: getDomains
+      tags: [email]
+      summary: Get available hi2.in domains
+      description: Returns the list of known domains on hi2.in
+      responses:
+        "200":
+          description: List of domains
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DomainsResult"
 components:
   schemas:
     HealthStatus:
@@ -33,4 +67,50 @@ components:
           type: string
       required:
         - status
-
+    EmailCheckInput:
+      type: object
+      required:
+        - prefix
+      properties:
+        prefix:
+          type: string
+          description: The username/prefix to check (e.g. "john" for john@hi2.in)
+        domain:
+          type: string
+          description: Domain to check (e.g. "hi2.in", "telegmail.com"). Defaults to random.
+        recaptchaToken:
+          type: string
+          description: reCAPTCHA v2 response token from the browser widget.
+    EmailCheckResult:
+      type: object
+      required:
+        - status
+        - prefix
+      properties:
+        status:
+          type: string
+          enum: [available, taken, unverifiable, rate_limited, error]
+          description: |
+            available - email was available (and is now registered as a temp inbox)
+            taken - email is already taken
+            unverifiable - could not verify (reCAPTCHA required)
+            rate_limited - too many requests, try again later
+            error - unexpected error
+        prefix:
+          type: string
+        email:
+          type: ["string", "null"]
+          description: Full email address checked
+        domain:
+          type: ["string", "null"]
+        message:
+          type: ["string", "null"]
+    DomainsResult:
+      type: object
+      required:
+        - domains
+      properties:
+        domains:
+          type: array
+          items:
+            type: string
